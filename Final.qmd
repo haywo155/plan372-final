@@ -1,0 +1,587 @@
+---
+title: "Final Project"
+author: "Silas Haywood"
+format: html
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+## Packages
+
+```{r}
+library(tidyverse)
+library(sf)
+library(gt)
+library(tidycensus)
+library(tigris)
+library(ggspatial)
+options(tigris_use_cache = TRUE, tigris_progress_bar = FALSE)
+
+crash_data <- read_csv("~/Documents/Fall_2026/PLAN372/Final/NCDOT_NonMotoristCrashes/NCDOT_NonMotoristCrashes.csv",
+                       na = c("", "NA", "#N/A"))
+```
+
+## Cleaning the Data
+
+```{r}
+#Speed limits were recorded as ranges ("30 - 35 MPH") from 2007-2022
+#and as exact numbers ("35") from 2023 on, so put every crash into the same 6 ranges
+#https://dplyr.tidyverse.org/reference/case-and-replace-when.html
+#https://r-graph-gallery.com/267-reorder-a-variable-in-ggplot2
+crash_data <- crash_data %>%
+  mutate(
+    speed_bin = case_when(
+      SpeedLimit %in% c("5 - 15 MPH", "5", "10", "15") ~ "5-15",
+      SpeedLimit %in% c("20 - 25 MPH", "20", "25") ~ "20-25",
+      SpeedLimit %in% c("30 - 35 MPH", "30", "35") ~ "30-35",
+      SpeedLimit %in% c("40 - 45 MPH", "40", "45") ~ "40-45",
+      SpeedLimit %in% c("50 - 55 MPH", "50", "55") ~ "50-55",
+      SpeedLimit %in% c("60 - 75 MPH", "60", "65", "70", "75") ~ "60-75"
+      #Anything else ("Unknown", or odd values like 21 or 32) becomes NA
+    ),
+    speed_bin = factor(speed_bin, levels = c("5-15", "20-25", "30-35", "40-45", "50-55", "60-75")),
+
+    #Killed or seriously injured (KSI) = non-motorist injury is K or A
+    ksi = if_else(NM_Inj %in% c("K: Killed", "A: Suspected Serious Injury"), 1, 0),
+    fatal = if_else(NM_Inj == "K: Killed", 1, 0),
+
+    #Combine lighting into 4 groups
+    light = case_when(
+      LightCond == "Daylight" ~ "Daylight",
+      LightCond %in% c("Dawn", "Dusk") ~ "Dawn or dusk",
+      LightCond == "Dark - Lighted Roadway" ~ "Dark, lighted road",
+      LightCond == "Dark - Roadway Not Lighted" ~ "Dark, unlighted road"
+    ),
+
+    #Group lanes
+    lanes = case_when(
+      NumLanes %in% c("1", "2") ~ "1-2",
+      NumLanes %in% c("3", "4") ~ "3-4",
+      NumLanes %in% c("5", "6", "7", "8", "9", "9 or more", "10", "11", "12") ~ "5+"
+    ),
+
+    #Pedestrians and bicyclists, everything else (scooters, wheelchairs, etc.) as Other
+    nm_type = case_when(
+      NM_Type == "Pedestrian" ~ "Pedestrian",
+      NM_Type == "Bicyclist" ~ "Bicyclist",
+      TRUE ~ "Other"
+    ),
+
+    #Age groups for the non-motorist
+    #"Not coded" and "Unknown" ages become NA
+    nm_age = as.numeric(if_else(NM_Age %in% c("Not coded", "Not Coded", "Unknown"), NA, NM_Age)),
+    age_group = case_when(
+      nm_age <= 15 ~ "0-15",
+      nm_age <= 24 ~ "16-24",
+      nm_age <= 44 ~ "25-44",
+      nm_age <= 64 ~ "45-64",
+      nm_age >= 65 ~ "65+"
+    ),
+
+    #Remove unknown values from the other variables
+    road_class = if_else(RdClass == "Unknown", NA, RdClass),
+    rural_urban = if_else(RuralUrban == "Not coded", NA, RuralUrban),
+    hit_run = if_else(HitRun == "Not coded", NA, HitRun)
+  )
+
+#Drop crashes with an unknown speed limit or unknown injury
+crashes <- crash_data %>%
+  filter(!is.na(speed_bin), NM_Inj != "Unknown Injury")
+
+#How many crashes were dropped and how many are left
+nrow(crash_data) - nrow(crashes)
+nrow(crashes)
+```
+
+## Statistics
+
+```{r}
+#Count of crashes by speed limit and injury level
+injury_by_speed <- crashes %>%
+  count(speed_bin, NM_Inj) %>%
+  pivot_wider(names_from = NM_Inj, values_from = n)
+
+injury_by_speed %>%
+  mutate(Total = (`A: Suspected Serious Injury` + `B: Suspected Minor Injury` + 
+                    `C: Possible Injury` + `K: Killed` + `O: No Injury`)) %>% 
+  gt() %>%
+  tab_header(title = "Table 1: Non-Motorist Injury by Posted Speed Limit") %>%
+  cols_label(speed_bin = "Speed Limit (mph)")
+
+#Share of crashes in each group for the main variables
+crashes %>% count(nm_type) %>% mutate(percent = n / sum(n) * 100)
+crashes %>% count(light) %>% mutate(percent = n / sum(n) * 100)
+crashes %>% count(rural_urban) %>% mutate(percent = n / sum(n) * 100)
+crashes %>% count(road_class) %>% mutate(percent = n / sum(n) * 100)
+crashes %>% count(hit_run) %>% mutate(percent = n / sum(n) * 100)
+
+#Crashes per year
+crashes %>% count(CrashYear)
+```
+
+## KSI and Fatality Rates by Speed Limit
+
+```{r}
+#Percent of crashes that were KSI and fatal at each speed limit
+speed_rates <- crashes %>%
+  group_by(speed_bin) %>%
+  summarize(
+    crashes = n(),
+    ksi_rate = mean(ksi) * 100,
+    fatal_rate = mean(fatal) * 100
+  )
+
+speed_rates %>%
+  select(speed_bin, crashes, ksi_rate, fatal_rate) %>%
+  gt() %>%
+  tab_header(title = "Table 2: KSI and Fatality Rates by Posted Speed Limit") %>%
+  cols_label(
+    speed_bin = "Speed Limit (mph)",
+    crashes = "Crashes",
+    ksi_rate = "KSI Rate (%)",
+    fatal_rate = "Fatality Rate (%)"
+  ) %>%
+  fmt_number(columns = c(ksi_rate, fatal_rate), decimals = 1) %>%
+  fmt_number(columns = crashes, decimals = 0)
+
+#Long shape so KSI and fatal can be plotted side by side
+speed_rates_long <- speed_rates %>%
+  select(speed_bin, ksi_rate, fatal_rate) %>%
+  pivot_longer(cols = c(ksi_rate, fatal_rate), names_to = "outcome", values_to = "rate") %>%
+  mutate(
+    outcome = if_else(outcome == "ksi_rate", "Killed or seriously injured", "Killed"),
+    outcome = factor(outcome, levels = c("Killed or seriously injured", "Killed"))
+  )
+
+#Figure 1
+fig1 <- ggplot(speed_rates_long, aes(x = speed_bin, y = rate, fill = outcome)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = paste0(round(rate), "%")),
+            position = position_dodge(width = 0.8), vjust = -0.5, size = 3) +
+  scale_fill_manual(values = c("#4682B4", "#FF8C00"), name = NULL) +
+  labs(
+    title = "Figure 1: Severe Injury and Death Rates by Posted Speed Limit",
+    subtitle = "NC non-motorist crashes, 2007-2025",
+    x = "Posted Speed Limit (mph)",
+    y = "Percent of Crashes",
+    caption = "Data Source: NCDOT Non-Motorist Crash Data"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+fig1
+ggsave("figures/fig1_rates_by_speed.png", fig1, width = 8, height = 5, bg = "white")
+```
+
+## KSI Rate by Speed Limit and Lighting
+
+```{r}
+light_rates <- crashes %>%
+  filter(!is.na(light)) %>%
+  group_by(speed_bin, light) %>%
+  summarize(
+    crashes = n(),
+    ksi_rate = mean(ksi) * 100
+  )
+
+#Figure 2
+fig2 <- ggplot(light_rates, aes(x = speed_bin, y = ksi_rate, color = light, group = light)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_color_manual(values = c("Daylight" = "#EEC900",
+                                "Dawn or dusk" = "#FF69B4",
+                                "Dark, lighted road" = "#87CEEB",
+                                "Dark, unlighted road" = "#000080"),
+                     name = NULL) +
+  labs(
+    title = "Figure 2: KSI Rate by Posted Speed Limit and Lighting",
+    x = "Posted Speed Limit (mph)",
+    y = "Percent of Crashes KSI",
+    caption = "Data Source: NCDOT Non-Motorist Crash Data"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+fig2
+ggsave("figures/fig2_ksi_by_light.png", fig2, width = 8, height = 5, bg = "white")
+```
+
+## KSI Rate for Pedestrians vs. Bicyclists
+
+```{r}
+type_rates <- crashes %>%
+  filter(nm_type != "Other") %>%
+  mutate(nm_type = factor(nm_type, levels = c("Pedestrian", "Bicyclist"))) %>%
+  group_by(speed_bin, nm_type) %>%
+  summarize(
+    crashes = n(),
+    ksi_rate = mean(ksi) * 100
+  )
+
+#Figure 3
+fig3 <- ggplot(type_rates, aes(x = speed_bin, y = ksi_rate, fill = nm_type)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = paste0(round(ksi_rate), "%")),
+            position = position_dodge(width = 0.8), vjust = -0.5, size = 3) +
+  scale_fill_manual(values = c("Pedestrian" = "#4682B4", "Bicyclist" = "#43CD80"), name = NULL) +
+  labs(
+    title = "Figure 3: KSI Rate for Pedestrians and Bicyclists",
+    x = "Posted Speed Limit (mph)",
+    y = "Percent of Crashes KSI",
+    caption = "Data Source: NCDOT Non-Motorist Crash Data"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+fig3
+ggsave("figures/fig3_ksi_by_type.png", fig3, width = 8, height = 5, bg = "white")
+```
+
+## Regression
+
+```{r}
+#Linear regression (lm) with KSI as a 1/0 outcome
+#Each coefficient x 100 = the change in the percent chance of KSI compared to the reference group
+#The first level listed in each factor is the reference group:
+#20-25 mph (usual neighborhood speed limit), daylight, urban, local street, pedestrian, age 25-44
+model_data <- crashes %>%
+  mutate(
+    speed_bin = factor(speed_bin, levels = c("20-25", "5-15", "30-35", "40-45", "50-55", "60-75")),
+    light = factor(light, levels = c("Daylight", "Dawn or dusk", "Dark, lighted road", "Dark, unlighted road")),
+    rural_urban = factor(rural_urban, levels = c("Urban", "Rural")),
+    road_class = factor(road_class, levels = c("Local Street", "Secondary Route", "NC Route", "US Route", "Interstate")),
+    nm_type = factor(nm_type, levels = c("Pedestrian", "Bicyclist", "Other")),
+    age_group = factor(age_group, levels = c("25-44", "0-15", "16-24", "45-64", "65+"))
+  ) %>%
+  drop_na(speed_bin, light, rural_urban, road_class, lanes, nm_type, age_group, hit_run, CrashAlcoh)
+
+nrow(model_data)
+
+#Model 1: speed limit only
+model1 <- lm(ksi ~ speed_bin, data = model_data)
+summary(model1)
+
+#Model 2: speed limit plus the road, lighting, and crash controls
+model2 <- lm(ksi ~ speed_bin + light + rural_urban + road_class + lanes + nm_type +
+               age_group + hit_run + CrashAlcoh + CrashYear,
+             data = model_data)
+summary(model2)
+
+#Table of coefficients in percentage points, with p-values
+#https://www.statology.org/extract-coefficients-from-lm-in-r/
+model2_table <- tibble(
+  variable = names(coef(model2)),
+  percentage_points = coef(model2) * 100,
+  p_value = summary(model2)$coefficients[, 4]
+) %>%
+  filter(variable != "(Intercept)") %>%
+  mutate(
+    #Labels for each coefficient
+    label = case_when(
+      variable == "speed_bin5-15" ~ "Speed limit 5-15 mph",
+      variable == "speed_bin30-35" ~ "Speed limit 30-35 mph",
+      variable == "speed_bin40-45" ~ "Speed limit 40-45 mph",
+      variable == "speed_bin50-55" ~ "Speed limit 50-55 mph",
+      variable == "speed_bin60-75" ~ "Speed limit 60-75 mph",
+      variable == "lightDawn or dusk" ~ "Dawn or dusk",
+      variable == "lightDark, lighted road" ~ "Dark, lighted road",
+      variable == "lightDark, unlighted road" ~ "Dark, unlighted road",
+      variable == "road_classSecondary Route" ~ "Secondary route",
+      variable == "road_classNC Route" ~ "NC route",
+      variable == "road_classUS Route" ~ "US route",
+      variable == "road_classInterstate" ~ "Interstate",
+      variable == "rural_urbanRural" ~ "Rural area",
+      variable == "lanes3-4" ~ "3-4 lanes",
+      variable == "lanes5+" ~ "5 or more lanes",
+      variable == "nm_typeBicyclist" ~ "Bicyclist",
+      variable == "nm_typeOther" ~ "Other non-motorist",
+      variable == "age_group0-15" ~ "Age 0-15",
+      variable == "age_group16-24" ~ "Age 16-24",
+      variable == "age_group45-64" ~ "Age 45-64",
+      variable == "age_group65+" ~ "Age 65+",
+      variable == "hit_runYes" ~ "Hit and run",
+      variable == "CrashAlcohYes" ~ "Alcohol involved",
+      variable == "CrashYear" ~ "Crash year (each year later)",
+      TRUE ~ variable
+    ),
+    #Show very small p-values as <0.001
+    p_value = if_else(p_value < 0.001, "<0.001", sprintf("%.3f", p_value))
+  )
+
+#Split the table into two halves so it sits side by side
+#Left: speed limit, lighting, road class. Right: everything else
+left_side <- model2_table %>%
+  filter(str_starts(variable, "speed_bin|light|road_class")) %>%
+  select(label, percentage_points, p_value)
+
+right_side <- model2_table %>%
+  filter(!str_starts(variable, "speed_bin|light|road_class")) %>%
+  select(label2 = label, percentage_points2 = percentage_points, p_value2 = p_value)
+
+#Make both halves the same length
+#https://www.rdocumentation.org/packages/tidytable/versions/0.10.2/topics/bind_cols.
+#https://search.r-project.org/CRAN/refmans/gt/html/tab_source_note.html
+n_rows <- max(nrow(left_side), nrow(right_side))
+left_side <- left_side[1:n_rows, ]
+right_side <- right_side[1:n_rows, ]
+
+bind_cols(left_side, right_side) %>%
+  gt() %>%
+  tab_header(title = "Table 3: Regression Results for KSI (Model 2)",
+             subtitle = "Change in the percent chance of KSI compared to the reference group, holding the other variables constant") %>%
+  tab_spanner(label = "Speed Limit, Lighting, and Road Class",
+              columns = c(label, percentage_points, p_value)) %>%
+  tab_spanner(label = "Location, Lanes, Person, and Crash Details",
+              columns = c(label2, percentage_points2, p_value2)) %>%
+  cols_label(
+    label = "Variable",
+    percentage_points = "Change (pct. points)",
+    p_value = "p-value",
+    label2 = "Variable",
+    percentage_points2 = "Change (pct. points)",
+    p_value2 = "p-value"
+  ) %>%
+  fmt_number(columns = c(percentage_points, percentage_points2), decimals = 1) %>%
+  cols_align(align = "right", columns = c(p_value, p_value2)) %>%
+  tab_style(style = cell_borders(sides = "left", color = "#999999"),
+            locations = cells_body(columns = label2)) %>%
+  tab_source_note(paste0("Reference groups: 20-25 mph, daylight, local street, urban, 1-2 lanes, ",
+                         "pedestrian, age 25-44, no hit and run, no alcohol. ",
+                         "Linear regression, n = ", format(nrow(model_data), big.mark = ","), " crashes."))
+```
+
+## Predicted Probability of KSI
+
+```{r}
+#Predict the chance of KSI at each speed limit for a "typical" crash:
+#a pedestrian aged 25-44 hit at night on a lighted, 3-4 lane urban secondary route,
+#no hit and run, no alcohol, in 2025
+typical_crash <- tibble(
+  speed_bin = c("5-15", "20-25", "30-35", "40-45", "50-55", "60-75"),
+  light = "Dark, lighted road",
+  rural_urban = "Urban",
+  road_class = "Secondary Route",
+  lanes = "3-4",
+  nm_type = "Pedestrian",
+  age_group = "25-44",
+  hit_run = "No",
+  CrashAlcoh = "No",
+  CrashYear = 2025
+)
+
+#Predict the percent chance of KSI using Model 2
+#https://search.r-project.org/R/refmans/stats/html/predict.lm.html
+typical_crash$predicted <- predict(model2, newdata = typical_crash) * 100
+
+typical_crash <- typical_crash %>%
+  mutate(
+    speed_bin = factor(speed_bin, levels = c("5-15", "20-25", "30-35", "40-45", "50-55", "60-75"))
+  )
+
+typical_crash %>% select(speed_bin, predicted)
+
+#Figure 4
+fig4 <- ggplot(typical_crash, aes(x = speed_bin, y = predicted)) +
+  geom_col(fill = "#4682B4", width = 0.7) +
+  geom_text(aes(label = paste0(round(predicted), "%")), vjust = -0.5, size = 3) +
+  labs(
+    title = "Figure 4: Predicted Chance of KSI by Posted Speed Limit",
+    subtitle = "Typical crash: pedestrian age 25-44, dark lighted urban secondary road, 3-4 lanes",
+    x = "Posted Speed Limit (mph)",
+    y = "Predicted Chance of KSI (%)",
+    caption = "From Model 2.\nData Source: NCDOT Non-Motorist Crash Data"
+  ) +
+  theme_minimal()
+
+fig4
+ggsave("figures/fig4_predicted_ksi.png", fig4, width = 8, height = 5, bg = "white")
+```
+
+## Robustness Checks
+
+```{r}
+#Fatal only instead of KSI
+model_fatal <- lm(fatal ~ speed_bin + light + rural_urban + road_class + lanes + nm_type +
+                    age_group + hit_run + CrashAlcoh + CrashYear,
+                  data = model_data)
+
+#Without hit and runs, since those crash reports may be less complete
+model_no_hitrun <- lm(ksi ~ speed_bin + light + rural_urban + road_class + lanes + nm_type +
+                        age_group + CrashAlcoh + CrashYear,
+                      data = model_data %>% filter(hit_run == "No"))
+
+#Only 2023-2025, when exact speed limits were recorded
+model_recent <- lm(ksi ~ speed_bin + light + rural_urban + road_class + lanes + nm_type +
+                     age_group + hit_run + CrashAlcoh,
+                   data = model_data %>% filter(CrashYear >= 2023))
+
+#Compare the speed limit coefficients (in percentage points) across the models
+#Coefficients 2-6 are the speed limit groups
+robustness <- tibble(
+  speed_bin = c("5-15", "30-35", "40-45", "50-55", "60-75"),
+  main_model = coef(model2)[2:6] * 100,
+  fatal_only = coef(model_fatal)[2:6] * 100,
+  no_hit_and_run = coef(model_no_hitrun)[2:6] * 100,
+  years_2023_2025 = coef(model_recent)[2:6] * 100
+)
+
+robustness %>%
+  gt() %>%
+  tab_header(title = "Table 4: Speed Limit Effects Across Models",
+             subtitle = "Change in percent chance compared to 20-25 mph (percentage points)") %>%
+  cols_label(
+    speed_bin = "Speed Limit (mph)",
+    main_model = "Main Model",
+    fatal_only = "Fatal Only",
+    no_hit_and_run = "No Hit and Runs",
+    years_2023_2025 = "2023-2025 Only"
+  ) %>%
+  fmt_number(columns = -speed_bin, decimals = 1)
+```
+
+## Map of KSI Crashes
+
+```{r}
+#Turn crashes into points
+ksi_points <- crashes %>%
+  filter(ksi == 1, !is.na(Latitude), !is.na(Longitude)) %>%
+  mutate(speed_group = if_else(speed_bin %in% c("40-45", "50-55", "60-75"),
+                               "40 mph or more", "Under 40 mph")) %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326) %>%
+  st_transform(32119) %>%
+  arrange(desc(speed_group))   #draw 40+ mph points last so they are on top
+
+#Percent of KSI crashes on roads 40 mph or more
+mean(ksi_points$speed_group == "40 mph or more") * 100
+
+#NC county outlines
+nc_counties <- counties(state = "NC", cb = TRUE) %>%
+  st_transform(32119)
+
+#Figure 5
+fig5 <- ggplot() +
+  geom_sf(data = nc_counties, fill = "#F2F2F2", color = "#B3B3B3", linewidth = 0.2) +
+  geom_sf(data = ksi_points, aes(color = speed_group), size = 0.4, alpha = 0.6) +
+  scale_color_manual(values = c("Under 40 mph" = "#4682B4", "40 mph or more" = "#FF8C00"),
+                     name = "Posted Speed Limit") +
+  annotation_scale(location = "bl", width_hint = 0.25) +
+  labs(
+    title = "Figure 5: Non-Motorist KSI Crashes in North Carolina, 2007-2025",
+    caption = "Data Source: NCDOT Non-Motorist Crash Data, US Census Bureau"
+  ) +
+  theme_void() +
+  theme(legend.position = "top")
+
+fig5
+ggsave("figures/fig5_map_ksi.png", fig5, width = 10, height = 5, bg = "white")
+```
+
+## Census Data and Equity
+
+```{r}
+#Tract median household income and households with no vehicle (ACS 2018-2022)
+#https://dplyr.tidyverse.org/reference/ntile.html
+nc_tracts <- get_acs(
+  progress_bar = FALSE,
+  geography = "tract",
+  state = "NC",
+  variables = c(med_income = "B19013_001",
+                total_hh = "B08201_001",
+                zero_veh_hh = "B08201_002"),
+  year = 2022,
+  survey = "acs5",
+  output = "wide",
+  geometry = TRUE
+) %>%
+  select(GEOID, med_income = med_incomeE, total_hh = total_hhE, zero_veh_hh = zero_veh_hhE) %>%
+  mutate(
+    pct_zero_veh = zero_veh_hh / total_hh * 100,
+    #Split tracts into 5 income groups (1 = lowest 20% of tracts)
+    income_group = ntile(med_income, 5)
+  ) %>%
+  st_transform(32119)
+
+#Join each crash to the tract it happened in
+crash_points <- crashes %>%
+  filter(!is.na(Latitude), !is.na(Longitude)) %>%
+  st_as_sf(coords = c("Longitude", "Latitude"), crs = 4326) %>%
+  st_transform(32119)
+
+crashes_tracts <- st_join(crash_points, nc_tracts) %>%
+  st_drop_geometry() %>%
+  filter(!is.na(income_group))
+
+#Crashes, share on 40+ mph roads, and KSI rate by tract income group
+income_summary <- crashes_tracts %>%
+  group_by(income_group) %>%
+  summarize(
+    crashes = n(),
+    pct_40_plus = mean(speed_bin %in% c("40-45", "50-55", "60-75")) * 100,
+    ksi_rate = mean(ksi) * 100,
+    avg_pct_zero_veh = mean(pct_zero_veh, na.rm = TRUE)
+  ) %>%
+  mutate(pct_of_crashes = crashes / sum(crashes) * 100)
+
+income_summary %>%
+  gt() %>%
+  tab_header(title = "Table 5: Crashes by Census Tract Income Group",
+             subtitle = "Group 1 = lowest-income 20% of NC tracts") %>%
+  cols_label(
+    income_group = "Income Group",
+    crashes = "Crashes",
+    pct_40_plus = "On 40+ mph Roads (%)",
+    ksi_rate = "KSI Rate (%)",
+    avg_pct_zero_veh = "Avg. Zero-Vehicle Households (%)",
+    pct_of_crashes = "Share of All Crashes (%)"
+  ) %>%
+  fmt_number(columns = -c(income_group, crashes), decimals = 1)
+
+#Figure 6
+income_long <- income_summary %>%
+  select(income_group, pct_40_plus, ksi_rate) %>%
+  pivot_longer(cols = c(pct_40_plus, ksi_rate), names_to = "measure", values_to = "percent") %>%
+  mutate(measure = if_else(measure == "pct_40_plus", "Crashes on 40+ mph roads", "Crashes that were KSI"))
+
+#https://stackoverflow.com/questions/69499334/how-to-rename-the-categories-of-a-plot-in-r
+fig6 <- ggplot(income_long, aes(x = factor(income_group), y = percent, fill = measure)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75) +
+  geom_text(aes(label = paste0(round(percent), "%")),
+            position = position_dodge(width = 0.8), vjust = -0.5, size = 3) +
+  scale_x_discrete(labels = c("1\n(Lowest)", "2", "3", "4", "5\n(Highest)")) +
+  scale_fill_manual(values = c("#4682B4", "#FF8C00"), name = NULL) +
+  labs(
+    title = "Figure 6: Crash Speed and Severity by Neighborhood Income",
+    x = "Census Tract Median Income Group",
+    y = "Percent of Crashes",
+    caption = "Data Source: NCDOT Non-Motorist Crash Data, ACS 2018-2022 5-Year Estimates"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+fig6
+ggsave("figures/fig6_equity_income.png", fig6, width = 8, height = 5, bg = "white")
+
+#Model 3: does speed still matter after adding neighborhood income and car ownership?
+model3_data <- crashes_tracts %>%
+  mutate(
+    speed_bin = factor(speed_bin, levels = c("20-25", "5-15", "30-35", "40-45", "50-55", "60-75")),
+    light = factor(light, levels = c("Daylight", "Dawn or dusk", "Dark, lighted road", "Dark, unlighted road")),
+    rural_urban = factor(rural_urban, levels = c("Urban", "Rural")),
+    road_class = factor(road_class, levels = c("Local Street", "Secondary Route", "NC Route", "US Route", "Interstate")),
+    nm_type = factor(nm_type, levels = c("Pedestrian", "Bicyclist", "Other")),
+    age_group = factor(age_group, levels = c("25-44", "0-15", "16-24", "45-64", "65+")),
+    income_group = factor(income_group)
+  ) %>%
+  drop_na(speed_bin, light, rural_urban, road_class, lanes, nm_type, age_group,
+          hit_run, CrashAlcoh, income_group, pct_zero_veh)
+
+model3 <- lm(ksi ~ speed_bin + light + rural_urban + road_class + lanes + nm_type +
+               age_group + hit_run + CrashAlcoh + CrashYear + income_group + pct_zero_veh,
+             data = model3_data)
+summary(model3)
+
+#Coefficients in percentage points (compare the speed limit ones to Model 2)
+coef(model3) * 100
+```
